@@ -1,5 +1,6 @@
 """從台股與比特幣公開日線學習指標與現貨回測。"""
 import argparse
+import csv
 import json
 import math
 import os
@@ -7,6 +8,7 @@ import ssl
 import subprocess
 from datetime import date, datetime, timedelta, timezone
 from statistics import mean
+from typing import NamedTuple
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -82,6 +84,18 @@ def fetch_btc_days():
     return days
 
 
+class Trade(NamedTuple):
+    date: date
+    action: str
+    price: float
+    signal: float
+    signal_date: date
+    quantity: float
+    fee: float
+    tax: float
+    cash: float
+
+
 def backtest(days, indicator, period, crypto=False):
     fee = 0.001 if crypto else FEE
     sell_tax = 0 if crypto else SELL_TAX
@@ -103,21 +117,56 @@ def backtest(days, indicator, period, crypto=False):
                 quantity = int(quantity)
             if quantity == 0:
                 continue
-            cash -= quantity * opening * (1 + fee)
-            trades.append((date, "買入", opening, value))
+            action = "買入"
+            filled = quantity
+            amount = filled * opening
+            commission, tax = amount * fee, 0
+            cash -= amount + commission
         elif not hold and quantity > 0:
-            cash += quantity * opening * (1 - fee - sell_tax)
+            action = "賣出"
+            filled = quantity
+            amount = filled * opening
+            commission, tax = amount * fee, amount * sell_tax
+            cash += amount - commission - tax
             quantity = 0
-            trades.append((date, "賣出", opening, value))
+        else:
+            continue
+        trades.append(Trade(date, action, opening, value, days[today - 1][0],
+                            filled, commission, tax, cash))
     equity = cash + quantity * closes[-1] * (1 - fee - sell_tax)
     return trades, equity
+
+
+def read_csv_days(path, period):
+    days = []
+    with open(path, encoding="utf-8-sig", newline="") as source:
+        rows = csv.reader(source, strict=True)
+        if next(rows, None) != ["date", "open", "close"]:
+            raise ValueError("CSV 表頭須為 date,open,close")
+        for row in rows:
+            try:
+                raw_date, raw_open, raw_close = row
+                day = date.fromisoformat(raw_date)
+                opening, closing = float(raw_open), float(raw_close)
+                if not all(math.isfinite(p) and p > 0 for p in (opening, closing)):
+                    raise ValueError("價格須為有限正數")
+                if days and day <= days[-1][0]:
+                    raise ValueError("日期須逐日遞增")
+            except ValueError as error:
+                raise ValueError(f"CSV 第 {rows.line_num} 行：{error}") from error
+            days.append((day, opening, closing))
+    if len(days) < period + 2:
+        raise ValueError(f"週期 {period} 至少需要 {period + 2} 根日線")
+    return days
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--indicator", choices=["ma", "roc"], default="ma")
     parser.add_argument("--period", type=int, default=20)
+    parser.add_argument("--trades-csv", metavar="FILE", help="將成交明細寫入新的 CSV 檔")
     assets = parser.add_mutually_exclusive_group()
+    assets.add_argument("--csv", metavar="FILE", help="離線讀取 CSV，使用台股交易規則")
     assets.add_argument("--btc", action="store_true", help="使用幣託 BTC/TWD 日線")
     assets.add_argument("--stock", choices=["2330", "2317"], default="2330", help="2330 台積電或 2317 鴻海")
     args = parser.parse_args()
@@ -125,14 +174,29 @@ def main():
         parser.error("週期請輸入 2 到 60 的整數")
     label = "BTC/TWD（UTC）" if args.btc else f"上市普通股 {args.stock}"
     try:
-        days = fetch_btc_days() if args.btc else fetch_days(args.stock)
-    except (OSError, URLError, ValueError, TypeError, KeyError, IndexError, subprocess.CalledProcessError) as error:
+        if args.csv is not None:
+            label = f"CSV {args.csv}（台股規則）"
+            days = read_csv_days(args.csv, args.period)
+        else:
+            days = fetch_btc_days() if args.btc else fetch_days(args.stock)
+    except (OSError, URLError, ValueError, csv.Error, TypeError, KeyError, IndexError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"無法讀取{label}日線：{error}\n")
     trades, equity = backtest(days, args.indicator, args.period, crypto=args.btc)
+    if args.trades_csv is not None:
+        try:
+            with open(args.trades_csv, "x", encoding="utf-8-sig", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow(["訊號日期", "成交日期", "買賣方向", "成交價", "數量", "手續費", "交易稅", "成交後現金"])
+                for trade in trades:
+                    writer.writerow([trade.signal_date, trade.date, trade.action, trade.price,
+                                     trade.quantity, f"{trade.fee:.6f}", f"{trade.tax:.6f}", f"{trade.cash:.6f}"])
+        except OSError as error:
+            parser.exit(1, f"無法建立成交明細 {args.trades_csv}：{error}\n")
     print(f"{label}｜{days[0][0]} 至 {days[-1][0]}｜{len(days)} 根日線")
-    print(f"{args.indicator.upper()} {args.period} 個交易日｜首個可成交日 {days[-59][0]}")
-    for date, action, price, signal in trades:
-        print(f"{date} {action}  開盤價 {price:,.2f}  前一天指標 {signal:,.2f}")
+    first = max(args.period + 1, len(days) - 59)
+    print(f"{args.indicator.upper()} {args.period} 個交易日｜首個可成交日 {days[first][0]}")
+    for trade in trades:
+        print(f"{trade.date} {trade.action}  開盤價 {trade.price:,.2f}  前一天指標 {trade.signal:,.2f}")
     print(f"買賣訊號成交 {len(trades)} 次｜本金 10,000 TWD｜期末淨值 {equity:,.2f} TWD")
     print(f"扣費報酬率 {(equity / 10000 - 1):.2%}")
 
